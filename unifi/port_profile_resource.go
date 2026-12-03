@@ -377,7 +377,8 @@ func (r *portProfileResource) Schema(
 					"`customize` requires a native network that carries a VLAN id, unless " +
 					"`tagged_vlan_mgmt` is `custom`: otherwise the controller silently stores " +
 					"`all` for a profile whose native network is untagged, which the provider " +
-					"rejects at plan time rather than letting the apply leave the resource tainted.",
+					"rejects at plan time rather than letting the apply leave the resource tainted. " +
+					"An unchanged imported profile is allowed because no write is planned.",
 				Optional: true,
 				Computed: true,
 				Validators: []validator.String{
@@ -871,6 +872,7 @@ func (r *portProfileResource) Update(
 
 	portProfile.ID = id
 	portProfile.SiteID = site
+	carryUnexposedPortProfileFields(currentPortProfile, portProfile)
 
 	apiPortProfile, err := r.client.UpdatePortProfile(ctx, site, portProfile)
 	if err != nil {
@@ -1015,6 +1017,12 @@ func (r *portProfileResource) ModifyPlan(
 	planDefaultOnCreate(ctx, req, resp, path.Root("lldpmed").AtName("enabled"),
 		types.BoolValue(true), hasPrior)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// A refreshed, unchanged legacy profile requires no write. Keep the guard
+	// for creates and updates, where the controller can rewrite customize.
+	if hasPrior && req.Plan.Raw.Equal(req.State.Raw) {
 		return
 	}
 
@@ -1455,21 +1463,19 @@ func (r *portProfileResource) portProfileToModel(
 
 	model.PortKeepaliveEnabled = types.BoolValue(portProfile.PortKeepaliveEnabled)
 
-	if len(portProfile.ExcludedNetworkIDs) > 0 {
-		s, d := types.SetValueFrom(ctx, types.StringType, portProfile.ExcludedNetworkIDs)
-		diags.Append(d...)
-		model.ExcludedNetworkConfIDs = s
-	} else {
-		model.ExcludedNetworkConfIDs = types.SetNull(types.StringType)
-	}
+	// The controller can store the same network ID twice: creating a network
+	// appends it to every Custom-trunk profile's excluded list, and an update
+	// that already lists the new ID in the same apply adds it again. A set
+	// cannot hold duplicates ("Duplicate Set Element" on every later plan), so
+	// read through stringSetFromAPI, which drops them; the next update then
+	// writes a clean list back.
+	excluded, d := stringSetFromAPI(portProfile.ExcludedNetworkIDs, true)
+	diags.Append(d...)
+	model.ExcludedNetworkConfIDs = excluded
 
-	if len(portProfile.MulticastRouterNetworkIDs) > 0 {
-		s, d := types.SetValueFrom(ctx, types.StringType, portProfile.MulticastRouterNetworkIDs)
-		diags.Append(d...)
-		model.MulticastRouterNetworkIDs = s
-	} else {
-		model.MulticastRouterNetworkIDs = types.SetNull(types.StringType)
-	}
+	multicast, d := stringSetFromAPI(portProfile.MulticastRouterNetworkIDs, true)
+	diags.Append(d...)
+	model.MulticastRouterNetworkIDs = multicast
 
 	// Round-trip the rate-limit, priority-queue and storm-control fields from
 	// the controller. These used to be hardcoded to null/false regardless of
@@ -1719,4 +1725,19 @@ func forwardForTaggedVLANMgmt(taggedVLANMgmt string) string {
 	default:
 		return "all"
 	}
+}
+
+// carryUnexposedPortProfileFields copies from the controller's profile the
+// fields go-unifi always sends but the schema does not expose. The update body
+// is built from the model, so without this every update would send them as
+// false and switch off what was set in the UI (#741).
+func carryUnexposedPortProfileFields(current, body *unifi.PortProfile) {
+	body.EeeEnabled = current.EeeEnabled
+	body.FlowControlEnabled = current.FlowControlEnabled
+	body.LdStatus = current.LdStatus
+	body.LinkDebounceAuto = current.LinkDebounceAuto
+	body.PrecisionTimeProtocolEnabled = current.PrecisionTimeProtocolEnabled
+	body.StablePortEnabled = current.StablePortEnabled
+	body.StpBpduGuardEnabled = current.StpBpduGuardEnabled
+	body.StpUplink = current.StpUplink
 }
